@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/ipwho-sdk?style=flat-square)](https://crates.io/crates/ipwho-sdk) [![docs.rs](https://img.shields.io/docsrs/ipwho-sdk?style=flat-square)](https://docs.rs/ipwho-sdk) [![license](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/lavrox/SDK-IPWho-IP-Geolocation-Rust/blob/main/LICENSE)
 
-Official Rust SDK for the [IPWho](https://www.ipwho.org) **IP geolocation API** — geoip lookup, IP location, IP to country / latitude / longitude, ASN/ISP, timezone, currency, flag, and proxy/VPN detection. Works as an IP lookup / ip-geolocation client for IPv4 and IPv6 (`lookup`, `me`, `bulk`).
+Official Rust SDK for the [IPWho](https://www.ipwho.org) **IP geolocation API** — geoip lookup, IP location, IP to country / latitude / longitude, ASN/ISP, timezone, currency, flag, and basic VPN, Tor and threat-level signals. Works as an IP lookup / ip-geolocation client for IPv4 and IPv6 (`lookup`, `me`, `bulk`).
 
 - Product: [ipwho.org](https://www.ipwho.org)
 - API docs: [ipwho.org/docs](https://www.ipwho.org/docs)
