@@ -1,3 +1,6 @@
+use std::fmt;
+
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,7 +18,10 @@ pub enum IpWhoError {
 
     /// The API returned an unsuccessful HTTP status.
     #[error("API error (status {status}): {message}")]
-    Api { status: reqwest::StatusCode, message: String },
+    Api {
+        status: reqwest::StatusCode,
+        message: String,
+    },
 
     /// The API responded with `success: false` and an optional message.
     #[error("API returned success=false: {0}")]
@@ -219,6 +225,21 @@ pub struct GeoData {
     pub user_agent: Option<UserAgent>,
 }
 
+impl GeoData {
+    fn from_raw_text(text: String) -> Self {
+        Self {
+            ip: text,
+            geo_location: None,
+            timezone: None,
+            flag: None,
+            currency: None,
+            connection: None,
+            security: None,
+            user_agent: None,
+        }
+    }
+}
+
 /// Top-level API response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpGeoResponse {
@@ -243,8 +264,40 @@ pub struct ErrorResponse {
 /// Wraps the `responseArray` from the bulk endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkData {
-    #[serde(default, rename = "responseArray")]
+    #[serde(
+        default,
+        rename = "responseArray",
+        deserialize_with = "deserialize_bulk_rows"
+    )]
     pub response_array: Option<Vec<IpGeoResponse>>,
+}
+
+fn deserialize_bulk_rows<'de, D>(deserializer: D) -> Result<Option<Vec<IpGeoResponse>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let rows: Option<Vec<serde_json::Value>> = Option::deserialize(deserializer)?;
+    rows.map(|rows| {
+        rows.into_iter()
+            .map(bulk_row)
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .transpose()
+    .map_err(serde::de::Error::custom)
+}
+
+/// Reads one bulk result. The API sends each row flat:
+/// `{success, ip, geoLocation, ...}` or `{success: false, ip, message}`.
+/// A row already nested under `data` is accepted too.
+fn bulk_row(row: serde_json::Value) -> Result<IpGeoResponse, serde_json::Error> {
+    let mut response = IpGeoResponse::deserialize(&row)?;
+    if row.get("data").is_none() {
+        response.data = Some(GeoData::deserialize(&row)?);
+    }
+    if !response.success {
+        response.message = error_message(&row).map(str::to_owned);
+    }
+    Ok(response)
 }
 
 /// Response from the `/bulk/{bulkIP}` endpoint.
@@ -265,39 +318,49 @@ fn default_data() -> Option<BulkData> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Rust client for the IPWho IP Geolocation API.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IPWhoClient {
     http: reqwest::Client,
     base_url: Url,
     api_key: String,
 }
 
+impl fmt::Debug for IPWhoClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IPWhoClient")
+            .finish_non_exhaustive()
+    }
+}
+
 impl IPWhoClient {
     /// Create a new client with the given API key.
     ///
-    /// `api_key` is required by the API as the `apiKey` query parameter.
+    /// The key is trimmed and sent as `Authorization: Bearer`.
+    /// An empty key or a key containing non-printable or non-ASCII characters is rejected.
     pub fn new<S: Into<String>>(api_key: S) -> Result<Self, IpWhoError> {
+        let api_key = api_key.into().trim().to_owned();
+        authorization(&api_key)?;
         let http = reqwest::Client::builder()
-            .user_agent("ipwho-rust-sdk/1.0.0")
+            .user_agent(concat!("ipwho-rust-sdk/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let base_url = Url::parse("https://api.ipwho.org")?;
         Ok(Self {
             http,
             base_url,
-            api_key: api_key.into(),
+            api_key,
         })
     }
 
     /// Create a new client with a custom HTTP client and base URL.
-    pub fn with_client<S: Into<String>>(
-        api_key: S,
-        http: reqwest::Client,
-        base_url: Url,
-    ) -> Self {
+    ///
+    /// Lookup paths are appended to the base path, and its query is preserved.
+    /// Requests validate the trimmed API key before sending it as a Bearer header.
+    pub fn with_client<S: Into<String>>(api_key: S, http: reqwest::Client, base_url: Url) -> Self {
         Self {
             http,
             base_url,
-            api_key: api_key.into(),
+            api_key: api_key.into().trim().to_owned(),
         }
     }
 
@@ -314,8 +377,8 @@ impl IPWhoClient {
         format: Option<&str>,
         fields: Option<&str>,
     ) -> Result<IpGeoResponse, IpWhoError> {
-        let path = format!("/ip/{ip}");
-        self.request(&path, format, fields).await
+        let url = self.endpoint(&["ip", ip])?;
+        self.request(url, format, fields).await
     }
 
     /// Look up geolocation data for the caller's own IP address.
@@ -327,98 +390,180 @@ impl IPWhoClient {
         format: Option<&str>,
         fields: Option<&str>,
     ) -> Result<IpGeoResponse, IpWhoError> {
-        self.request("/me", format, fields).await
+        self.request(self.endpoint(&["me"])?, format, fields).await
     }
 
     /// Perform a bulk IP lookup.
     ///
     /// - `ips`: Slice of IPv4/IPv6 addresses.
+    ///
+    /// Rows retain the server's order. Check each row's `success`.
+    /// A failed row can carry the address and a message or API error code.
     pub async fn bulk(&self, ips: &[&str]) -> Result<BulkResponse, IpWhoError> {
         if ips.is_empty() {
             return Err(IpWhoError::Validation("IP list must not be empty".into()));
         }
-        let bulk_param = ips.join(",");
-        let path = format!("/bulk/{bulk_param}");
-
-        let mut url = self.base_url.join(&path).map_err(IpWhoError::Url)?;
-        url.query_pairs_mut()
-            .append_pair("apiKey", &self.api_key);
-
-        let resp = self.http.get(url.clone()).send().await?;
+        let url = self.endpoint(&["bulk", &ips.join(",")])?;
+        let resp = self.send(url).await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = resp.text().await.map_err(reqwest::Error::without_url)?;
 
         if !status.is_success() {
             return Err(self.parse_error(status, &text));
         }
 
-        let parsed: BulkResponse = serde_json::from_str(&text)?;
+        let mut parsed: BulkResponse = self.read_json(&text)?;
         if !parsed.success {
-            return Err(IpWhoError::ApiLogical(
-                "Bulk API returned success=false".into(),
-            ));
+            return Err(self.logical_error(&text, "Bulk API returned success=false"));
+        }
+        if let Some(rows) = parsed
+            .data
+            .as_mut()
+            .and_then(|data| data.response_array.as_mut())
+        {
+            for row in rows.iter_mut().filter(|row| !row.success) {
+                if let Some(message) = &mut row.message {
+                    *message = self.redact(message);
+                }
+            }
         }
         Ok(parsed)
     }
 
     // ── Internal ───────────────────────────────────────────────────────
 
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, IpWhoError> {
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|()| url::ParseError::RelativeUrlWithCannotBeABaseBase)?
+            .pop_if_empty()
+            .extend(segments);
+        url.set_fragment(None);
+        Ok(url)
+    }
+
     async fn request(
         &self,
-        path: &str,
+        mut url: Url,
         format: Option<&str>,
         fields: Option<&str>,
     ) -> Result<IpGeoResponse, IpWhoError> {
-        let mut url = self.base_url.join(path).map_err(IpWhoError::Url)?;
-
-        {
+        let format = format.filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("json"));
+        let raw_requested =
+            format.is_some_and(|f| f.eq_ignore_ascii_case("csv") || f.eq_ignore_ascii_case("xml"));
+        let fields = fields.filter(|f| !f.is_empty());
+        // Only open the query when there is something to add, to avoid a bare "?".
+        if format.is_some() || fields.is_some() {
             let mut qp = url.query_pairs_mut();
-            qp.append_pair("apiKey", &self.api_key);
             if let Some(f) = format {
-                if f != "json" {
-                    qp.append_pair("format", f);
-                }
+                qp.append_pair("format", f);
             }
             if let Some(f) = fields {
-                if !f.is_empty() {
-                    qp.append_pair("get", f);
-                }
+                qp.append_pair("get", f);
             }
         }
 
-        let resp = self.http.get(url.clone()).send().await?;
+        let resp = self.send(url).await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let json_content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.split(';').next())
+            .is_some_and(|media_type| {
+                let media_type = media_type.trim().to_ascii_lowercase();
+                media_type == "application/json" || media_type.ends_with("+json")
+            });
+        let text = resp.text().await.map_err(reqwest::Error::without_url)?;
 
         if !status.is_success() {
             return Err(self.parse_error(status, &text));
         }
 
-        let parsed: IpGeoResponse = serde_json::from_str(&text)?;
+        // A gateway can return a JSON envelope even when CSV or XML was requested.
+        if raw_requested && !json_content_type && !json_body(&text).trim_start().starts_with('{') {
+            return Ok(IpGeoResponse {
+                success: true,
+                data: Some(GeoData::from_raw_text(text)),
+                message: None,
+            });
+        }
+
+        let parsed: IpGeoResponse = self.read_json(&text)?;
         if !parsed.success {
-            return Err(IpWhoError::ApiLogical(
-                parsed
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| "API returned success=false".into()),
-            ));
+            return Err(self.logical_error(&text, "API returned success=false"));
         }
         Ok(parsed)
     }
 
-    fn parse_error(&self, status: reqwest::StatusCode, body: &str) -> IpWhoError {
-        if let Ok(err) = serde_json::from_str::<ErrorResponse>(body) {
-            IpWhoError::Api {
-                status,
-                message: err.message.unwrap_or_else(|| "unknown error".into()),
+    async fn send(&self, url: Url) -> Result<reqwest::Response, IpWhoError> {
+        let response = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, authorization(&self.api_key)?)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        Ok(response)
+    }
+
+    fn read_json<T: serde::de::DeserializeOwned>(&self, body: &str) -> Result<T, IpWhoError> {
+        serde_json::from_str(json_body(body)).map_err(|error: serde_json::Error| {
+            if !self.api_key.is_empty() && error.to_string().contains(&self.api_key) {
+                IpWhoError::Json(serde::de::Error::custom(self.redact(&error.to_string())))
+            } else {
+                IpWhoError::Json(error)
             }
+        })
+    }
+
+    fn redact(&self, message: &str) -> String {
+        if self.api_key.is_empty() {
+            message.to_owned()
         } else {
-            IpWhoError::Api {
-                status,
-                message: body.to_string(),
-            }
+            message.replace(&self.api_key, "[REDACTED]")
         }
     }
+
+    fn logical_error(&self, body: &str, fallback: &str) -> IpWhoError {
+        let value = serde_json::from_str(json_body(body)).unwrap_or(serde_json::Value::Null);
+        IpWhoError::ApiLogical(self.redact(error_message(&value).unwrap_or(fallback)))
+    }
+
+    fn parse_error(&self, status: reqwest::StatusCode, body: &str) -> IpWhoError {
+        let message = match serde_json::from_str(json_body(body)) {
+            Ok(value) => self.redact(error_message(&value).unwrap_or("unknown error")),
+            Err(_) => self.redact(body),
+        };
+        IpWhoError::Api { status, message }
+    }
+}
+
+fn authorization(key: &str) -> Result<HeaderValue, IpWhoError> {
+    if key.is_empty() {
+        return Err(IpWhoError::Validation("api_key is required".into()));
+    }
+    let mut header = HeaderValue::from_str(&format!("Bearer {key}"))
+        .ok()
+        .filter(|_| key.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+        .ok_or_else(|| {
+            IpWhoError::Validation("api_key contains characters that are not allowed".into())
+        })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn json_body(body: &str) -> &str {
+    body.strip_prefix('\u{feff}').unwrap_or(body)
+}
+
+fn error_message(value: &serde_json::Value) -> Option<&str> {
+    ["message", "error"].into_iter().find_map(|key| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|message| !message.is_empty())
+    })
 }
 
 #[cfg(test)]
@@ -433,12 +578,12 @@ mod tests {
                 "ip": "8.8.8.8",
                 "geoLocation": {
                     "continent": "North America",
-                    "continent_code": "NA",
+                    "continentCode": "NA",
                     "country": "United States",
-                    "country_code": "US",
+                    "countryCode": "US",
                     "capital": "Washington",
                     "region": "California",
-                    "region_code": "CA",
+                    "regionCode": "CA",
                     "city": "Mountain View",
                     "postal_Code": "94043",
                     "dial_code": "1",
@@ -495,4 +640,3 @@ mod tests {
         assert_eq!(err.message.as_deref(), Some("Invalid API key"));
     }
 }
-

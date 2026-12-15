@@ -15,20 +15,28 @@ Open a free [Lavrox](https://lavrox.com) account to get an API key for [IPWho](h
 
 ## Installation
 
-```bash
-cargo add ipwho-sdk
-```
+After 2.0.0 is published, install the SDK and the Tokio runtime used by the example.
 
-Tokio + reqwest. Client: `IPWhoClient`.
+```bash
+cargo add ipwho-sdk@2.0.0
+cargo add tokio@1 --features macros,rt-multi-thread
+```
 
 ## Quick Start
 
 ```rust
-let client = IPWhoClient::new(std::env::var("IPWHO_API_KEY")?)?;
+use ipwho_sdk::IPWhoClient;
 
-let resp = client.lookup("8.8.8.8", None, None).await?; // GET /ip/{ip}
-let me = client.me(None, None).await?;                  // GET /me
-let bulk = client.bulk(&["8.8.8.8", "1.1.1.1"]).await?; // BulkResponse
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = IPWhoClient::new(std::env::var("IPWHO_API_KEY")?)?;
+
+    let resp = client.lookup("8.8.8.8", None, None).await?;
+    let me = client.me(None, None).await?;
+    let bulk = client.bulk(&["8.8.8.8", "1.1.1.1"]).await?;
+    println!("{resp:?} {me:?} {bulk:?}");
+    Ok(())
+}
 ```
 
 ```
@@ -45,6 +53,8 @@ IpGeoResponse
     ├── security
     └── user_agent
 ```
+
+The client sends your API key in the `Authorization: Bearer` header.
 
 ## Reading the full response (8.8.8.8)
 
@@ -107,16 +117,33 @@ let me = client.me(None, None).await?;
 println!("{:?}", me.data.as_ref().map(|d| &d.ip));
 
 let bulk = client.bulk(&["8.8.8.8", "1.1.1.1"]).await?;
-println!("{:?}", bulk.data);
+for row in bulk.data.and_then(|d| d.response_array).unwrap_or_default() {
+    let ip = row.data.as_ref().map(|d| d.ip.as_str()).unwrap_or_default();
+    if row.success {
+        let country = row.data.as_ref().and_then(|d| d.geo_location.as_ref()).and_then(|g| g.country.as_deref());
+        println!("{ip} {country:?}");
+    } else {
+        println!("{ip} {:?}", row.message);
+    }
+}
 ```
 
-`format` / `fields` are `Option<&str>` (`json`/`xml`/`csv`; comma-separated filter).
+`format` and `fields` are `Option<&str>`. The format can be `json`, `xml`, or `csv`, and the field filter is a comma-separated list. For a CSV or XML lookup reply, `data.ip` holds the raw response text. JSON fallback, including self lookup responses, keeps the structured reply. A JSON failure still returns an error.
+
+Bulk rows retain the server's order, including any repeated addresses it returns. Inspect each row's `success`. On failure, `message` contains the API's message or, if it is missing, the API error code. If the response includes both, the SDK exposes the message.
 
 ## API Reference
 
 ### `IPWhoClient::new(api_key) -> Result<Self, IpWhoError>`
 
-Also `with_client`. Query `apiKey`.
+`with_client(api_key, http, base_url) -> Self` uses the supplied reqwest client and appends endpoint paths to the gateway's base path. The base query is preserved. Use the supplied HTTP client to configure request timeouts.
+
+### Migrating from 1.0.0
+
+- Pass a nonempty API key. Both constructors trim surrounding whitespace. Handle `IpWhoError::Validation` from `new` for empty or invalid keys. The infallible `with_client` reports the same validation error when you make a request.
+- Configure custom gateways to accept or forward `Authorization: Bearer <key>`. Gateways that require the SDK to add an `apiKey` query parameter must be updated before switching to 2.0.0.
+- If a custom base URL previously contained a path or query that the SDK discarded, configure the base URL with only the prefix and query you want sent. Serve lookup endpoints under that prefix.
+- Check each bulk row's `success` before using `data`. Flat responses now populate `data`. Legacy nested responses and Rust method signatures remain supported.
 
 ### Errors
 
@@ -148,14 +175,16 @@ Serde renames match the live wire (`postal_Code`, `flag_Icon`, `isVpn`, `asn_num
 ## Troubleshooting
 
 - Key: [ipwho.org](https://www.ipwho.org).
-- HTTP 403: SDK sends `ipwho-rust-sdk/1.0.0`.
+- HTTP 403: SDK sends `ipwho-rust-sdk/2.0.0`.
 - Most nested values are `Option`.
 
 ## Testing
 
 ```bash
-IPWHO_API_KEY=your_key cargo test
+cargo test
 ```
+
+These tests need no API key: they run against a local stand-in server. For a live check, which uses lookups from your quota:
 
 ```bash
 IPWHO_API_KEY=your_key cargo run --example smoke
@@ -165,9 +194,7 @@ The live check is `examples/smoke.rs`.
 
 ## Changelog
 
-### v1.0.0
-
-- `lookup`, `me`, `bulk` matching [api.ipwho.org](https://api.ipwho.org)
+See [CHANGELOG.md](CHANGELOG.md) for changes in each release.
 
 ## License
 
